@@ -3739,7 +3739,8 @@ var UNLOCKS = {
   herdeiro:{title:"Herdeiro",desc:"Chegue ao terceiro líder de uma dinastia.",hint:"A dinastia continua."},
   colecionador_finais:{title:"Colecionador de finais",desc:"Descubra dois finais.",hint:"Histórias diferentes, fins diferentes."},
   porta_testemunha:{title:"Testemunha da porta",desc:"Carregue a marca do sino ou abra caminho para um final de porta.",hint:"Ouça o sino."},
-  rede_viva:{title:"Rede viva",desc:"Costure mapa, rio e rádio — ou berço e semente — numa história só.",hint:"Junte os novos ofícios."}
+  rede_viva:{title:"Rede viva",desc:"Costure mapa, rio e rádio — ou berço e semente — numa história só.",hint:"Junte os novos ofícios."},
+  noventa_invernos:{title:"Noventa invernos",desc:"Um líder viveu mais de 90 anos.",hint:"Longevidade rara: proteja o abrigo por décadas."}
 };
 function impactEvent(kind, action, id, title, text) {
   return { kind: kind, action: action, id: id, title: title, text: text };
@@ -3852,6 +3853,7 @@ function evaluateUnlocks(st, impacts) {
   if ((st.legacyEndings || 0) >= 2) grantUnlock(st, "colecionador_finais", impacts);
   if (st.marks.marca_sino || st.flags.porta_aberta_final) grantUnlock(st, "porta_testemunha", impacts);
   if (st.flags.rede_rotas_pronta || st.flags.geracao_berco_pronta) grantUnlock(st, "rede_viva", impacts);
+  if (st.leader && st.leader.age > 90) grantUnlock(st, "noventa_invernos", impacts);
 }
 function splitIds(v) { return v ? String(v).split(/\s+/).filter(Boolean) : []; }
 
@@ -3949,11 +3951,53 @@ function makeResidents(rng) {
   return shuffle(rng, residents);
 }
 
+/* ================= Idade e longevidade do líder (v11) =================
+   O modelo visual manda na faixa etária: jovem 27%, adulto 67% e
+   velho só 6%. Dentro de "velho", a maioria tem 60-69; passar dos 70
+   ao assumir é raro (~1,2%). A morte por velhice é um risco ANUAL
+   crescente, nunca garantido numa idade fixa, e só começa depois de
+   uma graça mínima de reinado. */
+var LEADER_AGE_WEIGHTS = { jovem: 0.27, adulto: 0.67, velho: 0.06 };
+var OLD_AGE_GRACE_CARDS = 12;
+function leaderYearsForBand(rng, band) {
+  var u = rng();
+  if (band === "jovem") return 19 + Math.floor(rng() * 11);          /* 19-29 */
+  if (band === "velho") {
+    if (u < 0.76) return 60 + Math.floor(rng() * 10);                /* 60-69 */
+    if (u < 0.93) return 70 + Math.floor(rng() * 5);                 /* 70-74 */
+    return 75 + Math.floor(rng() * 5);                               /* 75-79 */
+  }
+  if (u < 0.62) return 30 + Math.floor(rng() * 15);                  /* 30-44 */
+  if (u < 0.90) return 45 + Math.floor(rng() * 10);                  /* 45-54 */
+  return 55 + Math.floor(rng() * 5);                                 /* 55-59 */
+}
+function rollLeaderAge(rng) {
+  var u = rng();
+  var band = u < LEADER_AGE_WEIGHTS.jovem ? "jovem"
+    : u < LEADER_AGE_WEIGHTS.jovem + LEADER_AGE_WEIGHTS.adulto ? "adulto" : "velho";
+  return { band: band, years: leaderYearsForBand(rng, band) };
+}
+function oldAgeHazard(age) {
+  /* probabilidade de morrer de velhice no aniversário, por faixa */
+  if (age < 60) return 0;
+  if (age < 65) return 0.012;
+  if (age < 70) return 0.024;
+  if (age < 75) return 0.048;
+  if (age < 80) return 0.09;
+  if (age < 85) return 0.17;
+  if (age < 90) return 0.30;
+  if (age < 95) return 0.48;
+  if (age < 100) return 0.65;
+  return 0.80; /* teto: nem aos 100+ a morte é garantida */
+}
+
 /* ================= Nova dinastia ================= */
 function newLeader(rng, n) {
+  var rolled = rollLeaderAge(rng);
   return { name: LEADER_NAMES[Math.floor(rng() * LEADER_NAMES.length)],
     trait: TRAITS[Math.floor(rng() * TRAITS.length)],
-    age: 30 + Math.floor(rng() * 20), n: n, reignCards: 0, reignYears: 0 };
+    age: rolled.years, startAge: rolled.years, ageBand: rolled.band,
+    celebrated90: false, n: n, reignCards: 0, reignYears: 0 };
 }
 function newDynasty(rng, opts) {
   if (rng && typeof rng === "object") { opts = rng; rng = null; }
@@ -4061,6 +4105,8 @@ function ensureState(st) {
   if (!st.leader) st.leader = newLeader(stateRng(st), 1);
   st.leader.reignCards = st.leader.reignCards || 0;
   st.leader.reignYears = st.leader.reignYears || 0;
+  if (st.leader.startAge == null) st.leader.startAge = st.leader.age;
+  if (st.leader.celebrated90 == null) st.leader.celebrated90 = st.leader.age > 90 && !!st.unlocks.noventa_invernos;
   st.leader.age = st.leader.age || 35; st.leader.n = st.leader.n || 1;
   if (!st.residents || !st.residents.length) st.residents = makeResidents(stateRng(st));
   return st;
@@ -4465,6 +4511,13 @@ function applyChoice(st, card, side, rng) {
       tickNotes.push("Decreto: " + def.title);
     }
   });
+  if (st.leader.age > 90 && !st.leader.celebrated90) {
+    st.leader.celebrated90 = true;
+    st.chronicle.push({ year: st.year, leader: st.leader.name,
+      text: "Feito raro: " + st.leader.name + " completou " + st.leader.age +
+        " anos no comando do Abrigo 7. Pouquíssimos líderes veem tantos invernos." });
+    grantUnlock(st, "noventa_invernos", impacts);
+  }
   evaluateUnlocks(st, impacts);
   var out = { type: "card", result: choice.res || "", choice: choice, card: card,
               fxType: fxTypeFor(card, choice), delta: delta,
@@ -4530,7 +4583,10 @@ function applyChoice(st, card, side, rng) {
   /* hostilidade acumulada mata */
   var enemies = REL_CHARS.filter(function (c) { return st.rel[c] <= -5; }).length;
   if (enemies >= 2 && rng() < diff.assassin) { out.type = "death"; out.death = "morte_assassinato"; return out; }
-  if (st.leader.age > 60 && rng() < (st.leader.age - 60) * 0.05) { out.type = "death"; out.death = "velhice"; return out; }
+  if (yearChanged && st.leader.reignCards > OLD_AGE_GRACE_CARDS &&
+      rng() < oldAgeHazard(st.leader.age)) {
+    out.type = "death"; out.death = "velhice"; return out;
+  }
   /* marcas letais cobram quando o abrigo já está fraco */
   if (st.marks.febre_que_volta && st.meters.moral <= 18 && rng() < 0.10) {
     out.type = "death"; out.death = "morte_febre_marca"; return out;
@@ -4543,8 +4599,8 @@ function applyChoice(st, card, side, rng) {
 function succeed(st, deathId, rng) {
   ensureState(st);
   rng = resolveRng(st, rng);
-  st.reigns.push({ name: st.leader.name, trait: st.leader.trait, n: st.leader.n, years: st.leader.reignYears, cards: st.leader.reignCards, death: deathId, year: st.year });
-  st.chronicle.push({ year: st.year, leader: st.leader.name, text: "Morreu " + st.leader.name + (st.leader.trait ? ", " + st.leader.trait : "") + " — " + (DEATHS[deathId] ? DEATHS[deathId].title.toLowerCase() : "fim do reinado") + (st._deathOrigin ? ". Origem: " + st._deathOrigin : "") + "." });
+  st.reigns.push({ name: st.leader.name, trait: st.leader.trait, n: st.leader.n, years: st.leader.reignYears, cards: st.leader.reignCards, age: st.leader.age, startAge: st.leader.startAge, death: deathId, year: st.year });
+  st.chronicle.push({ year: st.year, leader: st.leader.name, text: "Morreu " + st.leader.name + (st.leader.trait ? ", " + st.leader.trait : "") + ", aos " + st.leader.age + " anos — " + (DEATHS[deathId] ? DEATHS[deathId].title.toLowerCase() : "fim do reinado") + (st._deathOrigin ? ". Origem: " + st._deathOrigin : "") + "." });
   delete st._deathOrigin;
   METERS.forEach(function (m) {
     st.meters[m] = Math.round(st.meters[m] + (50 - st.meters[m]) * 0.45);
@@ -4584,10 +4640,13 @@ global.ABRIGO = { METERS: METERS, METER_LABEL: METER_LABEL, WHO: WHO, DECK: DECK
   grantMark: grantMark, removeMark: removeMark, grantItem: grantItem,
   removeItem: removeItem, enactDecree: enactDecree, revokeDecree: revokeDecree,
   startGoal: startGoal, progressGoal: progressGoal, grantUnlock: grantUnlock,
-  evaluateUnlocks: evaluateUnlocks, decreeAdjust: decreeAdjust };
+  evaluateUnlocks: evaluateUnlocks, decreeAdjust: decreeAdjust,
+  LEADER_AGE_WEIGHTS: LEADER_AGE_WEIGHTS, OLD_AGE_GRACE_CARDS: OLD_AGE_GRACE_CARDS,
+  rollLeaderAge: rollLeaderAge, leaderYearsForBand: leaderYearsForBand,
+  oldAgeHazard: oldAgeHazard, newLeader: newLeader };
 })(typeof window !== "undefined" ? window : globalThis);
 </script>
-<script>/* Abrigo 7 v8 — biblioteca de 48 modelos pré-prontos de líder.
+<script>/* Abrigo 7 v11 — biblioteca de 48 modelos pré-prontos de líder.
    Sem gerador de peças: cada líder é um sprite íntegro, sorteado sem
    repetir até esgotar a biblioteca da dinastia. */
 (function(root,factory){var api=factory();if(typeof module!=='undefined'&&module.exports)module.exports=api;root.LeaderEngine=api;})(typeof self!=='undefined'?self:this,function(){
@@ -4602,12 +4661,51 @@ for(var i=0;i<24;i++)MODELS.push({id:'lider-f-'+String(i).padStart(2,'0'),gender
 for(var j=0;j<24;j++)MODELS.push({id:'lider-m-'+String(j).padStart(2,'0'),gender:'homem',age:AGES_M[j],name:NAMES_M[j]});
 function hashSeed(s){var h=2166136261;var str=String(s);for(var i=0;i<str.length;i++){h^=str.charCodeAt(i);h=Math.imul(h,16777619);}return h>>>0;}
 function rng(seed){var a=hashSeed(seed);return function(){a|=0;a=a+0x6D2B79F5|0;var t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
-function randomLeader(seed,used){
+var AGE_WEIGHTS={jovem:0.27,adulto:0.67,velho:0.06};
+function yearsForBand(r,band){
+  var u=r();
+  if(band==='jovem')return 19+Math.floor(r()*11);
+  if(band==='velho'){
+    if(u<0.76)return 60+Math.floor(r()*10);
+    if(u<0.93)return 70+Math.floor(r()*5);
+    return 75+Math.floor(r()*5);
+  }
+  if(u<0.62)return 30+Math.floor(r()*15);
+  if(u<0.90)return 45+Math.floor(r()*10);
+  return 55+Math.floor(r()*5);
+}
+function randomLeader(seed,used,opts){
+  opts=opts||{};
   var r=rng(seed), usedSet={}; (used||[]).forEach(function(id){usedSet[id]=1;});
-  var pool=MODELS.filter(function(m){return !usedSet[m.id];});
-  if(!pool.length)pool=MODELS.slice();
+  var bands=(opts.bands&&opts.bands.length?opts.bands:['jovem','adulto','velho'])
+    .filter(function(b){return AGE_WEIGHTS[b]!=null;});
+  if(!bands.length)bands=['adulto'];
+  function candidates(forBand,onlyUnused){
+    return MODELS.filter(function(m){
+      return m.age===forBand && (!opts.gender||m.gender===opts.gender) && (!onlyUnused||!usedSet[m.id]);
+    });
+  }
+  function drawBand(available){
+    var total=available.reduce(function(a,b){return a+AGE_WEIGHTS[b];},0), roll=r()*total;
+    for(var i=0;i<available.length;i++){roll-=AGE_WEIGHTS[available[i]];if(roll<0)return available[i];}
+    return available[available.length-1];
+  }
+  var band=drawBand(bands), pool=candidates(band,true);
+  if(!pool.length){
+    /* faixa esgotada (ex.: os 9 jovens): sorteia entre as faixas ainda
+       com modelos inéditos, sem repetir ninguém. Só recicla quando não
+       resta modelo inédito em nenhuma faixa permitida. */
+    var available=bands.filter(function(b){return candidates(b,true).length;});
+    if(available.length){band=drawBand(available);pool=candidates(band,true);}
+    else{
+      var last=(used||[])[(used||[]).length-1];
+      pool=candidates(band,false).filter(function(m){return m.id!==last;});
+      if(!pool.length)pool=candidates(band,false);
+    }
+  }
   var m=pool[Math.floor(r()*pool.length)];
-  return {model:m.id,gender:m.gender,age:m.age,expression:'sério',
+  var years=yearsForBand(r,band);
+  return {model:m.id,gender:m.gender,age:band,years:years,ageYears:years,expression:'sério',
     name:m.name+' '+EPITHETS[Math.floor(r()*EPITHETS.length)],seed:String(seed)};
 }
 function modelFor(appearance,seed,used){
@@ -4630,7 +4728,7 @@ function renderLeader(canvas,appearance){
   else{var img=new Image();img.onload=function(){cache[uri]=img;draw(img);};img.src=uri;}
 }
 function expressionForSituation(s){return {crise:'determinado',morte:'triste',luto:'triste',vitoria:'aliviado',sucessao:'sério',abertura:'determinado'}[s]||'sério';}
-return {MODELS:MODELS,hashSeed:hashSeed,rng:rng,randomLeader:randomLeader,modelFor:modelFor,artFor:artFor,renderLeader:renderLeader,expressionForSituation:expressionForSituation,isReady:function(){return true;}};
+return {MODELS:MODELS,AGE_WEIGHTS:AGE_WEIGHTS,yearsForBand:yearsForBand,hashSeed:hashSeed,rng:rng,randomLeader:randomLeader,modelFor:modelFor,artFor:artFor,renderLeader:renderLeader,expressionForSituation:expressionForSituation,isReady:function(){return true;}};
 });
 </script>
 <script>/* Abrigo 7 v5 — interface, impacto duradouro, configurações, temas e efeitos */
@@ -4763,15 +4861,20 @@ function ensureLeaderAppearance(fresh) {
   var cur = st.leader.appearance;
   if (!cur || !cur.model) {
     var seed = (st.seed || "abrigo7") + "-lider-" + st.leader.n;
+    var isTheo = fresh && st.leader.name === "Theo" && st.flags && st.flags.theo_sucessor;
     if (pendingLeader && pendingLeader.seed === (st.seed || "") && st.leader.n === 1) cur = pendingLeader.appearance;
+    else if (isTheo) cur = LeaderEngine.randomLeader(seed, st.usedLeaderModels,
+      { gender: "homem", bands: ["jovem", "adulto"] });
     else cur = LeaderEngine.randomLeader(seed, st.usedLeaderModels);
     st.leader.appearance = cur;
     if (st.usedLeaderModels.indexOf(cur.model) < 0) st.usedLeaderModels.push(cur.model);
     if (fresh) {
-      st.leader.name = String(cur.name || st.leader.name).split(" ")[0];
-      st.leader.age = cur.age === "velho" ? 62 + (LeaderEngine.hashSeed(seed) % 18)
-        : cur.age === "jovem" ? 19 + (LeaderEngine.hashSeed(seed) % 10)
-        : 32 + (LeaderEngine.hashSeed(seed) % 22);
+      if (!isTheo) st.leader.name = String(cur.name || st.leader.name).split(" ")[0];
+      st.leader.age = cur.years || cur.ageYears ||
+        (cur.age === "velho" ? 64 : cur.age === "jovem" ? 24 : 40);
+      st.leader.startAge = st.leader.age;
+      st.leader.ageBand = cur.age;
+      st.leader.celebrated90 = false;
     }
   } else if (st.usedLeaderModels.indexOf(cur.model) < 0) st.usedLeaderModels.push(cur.model);
 }
@@ -4841,6 +4944,7 @@ var SET_DEFAULTS = {
 var meta = load(META, null) || load(META2, null) || { deaths: {}, endings: {}, dynasties: 0, bestYears: 0 };
 meta.deaths = meta.deaths || {}; meta.endings = meta.endings || {};
 meta.unlocks = meta.unlocks || {}; meta.marksSeen = meta.marksSeen || {}; meta.itemsSeen = meta.itemsSeen || {};
+meta.oldestLeaderAge = meta.oldestLeaderAge || 0;
 var settings = load(SETK, null);
 if (!settings) { settings = {}; for (var dk in SET_DEFAULTS) settings[dk] = SET_DEFAULTS[dk]; if (meta.muted) settings.sound = false; }
 for (var sk in SET_DEFAULTS) if (settings[sk] === undefined) settings[sk] = SET_DEFAULTS[sk];
@@ -5132,6 +5236,12 @@ function portraitFor(c) {
 function syncMetaImpact() {
   if (!st) return;
   meta.unlocks = meta.unlocks || {}; meta.marksSeen = meta.marksSeen || {}; meta.itemsSeen = meta.itemsSeen || {};
+  meta.oldestLeaderAge = meta.oldestLeaderAge || 0;
+  if (st.leader && st.leader.age) meta.oldestLeaderAge = Math.max(meta.oldestLeaderAge, st.leader.age);
+  (st.reigns || []).forEach(function (r) {
+    if (r.age) meta.oldestLeaderAge = Math.max(meta.oldestLeaderAge, r.age);
+  });
+  if (meta.oldestLeaderAge > 90) meta.unlocks.noventa_invernos = true;
   Object.keys(st.unlocks || {}).forEach(function (k) { if (st.unlocks[k]) meta.unlocks[k] = true; });
   Object.keys(st.marks || {}).forEach(function (k) { meta.marksSeen[k] = true; });
   Object.keys(st.items || {}).forEach(function (k) { meta.itemsSeen[k] = true; });
@@ -5431,6 +5541,7 @@ function chronHTML(list, limit) {
 function epithet() {
   if (!st) return "";
   var y = st.leader.reignYears || 0;
+  if (st.leader.age > 90) return "“" + st.leader.name + ", que passou dos noventa invernos no comando.”";
   if (st.rep >= 6) return "“" + st.leader.name + ", de quem o abrigo fala baixo, com respeito.”";
   if (st.rep <= -6) return "“" + st.leader.name + ", de quem o abrigo fala baixo, com medo.”";
   if (y >= 12) return "“" + st.leader.name + ", que viu " + y + " anos passarem pela mesma porta.”";
@@ -5447,7 +5558,7 @@ function showDeath(id, out) {
   var deathOrigin = out.deathOrigin || out.echoOrigin;
   $("deathText").textContent = (out.result && !out.deathConditional ? out.result + " " : "") + d.text +
     (deathOrigin ? " E a crônica registra a origem desta morte: " + deathOrigin + "." : "");
-  $("deathMeta").textContent = st.leader.name + (st.leader.trait ? ", " + st.leader.trait : "") + " · " + st.leader.reignYears + " anos de reinado · ano " + st.year + " da dinastia · seed " + (st.seed || "—");
+  $("deathMeta").textContent = st.leader.name + (st.leader.trait ? ", " + st.leader.trait : "") + " · morreu aos " + st.leader.age + " anos · " + st.leader.reignYears + " anos de reinado · ano " + st.year + " da dinastia · seed " + (st.seed || "—");
   $("deathStamp").textContent = id === "velhice" ? "Descansou" : "Morto";
   show("death");
   $("deathveil").classList.add("on");
@@ -5570,7 +5681,7 @@ function renderShelter() {
   });
   h += "<h3>Reinados anteriores</h3>";
   h += st.reigns.length ? st.reigns.map(function (r) {
-    return '<div class="sysrow"><span class="nm">' + r.n + "º · " + esc(r.name) + " " + esc(r.trait || "") + '</span><span class="muted">' + r.years + " anos · " + (A.DEATHS[r.death] ? A.DEATHS[r.death].title : "") + "</span></div>";
+    return '<div class="sysrow"><span class="nm">' + r.n + "º · " + esc(r.name) + " " + esc(r.trait || "") + '</span><span class="muted">' + r.years + " anos de reinado" + (r.age ? " · morreu aos " + r.age : "") + (r.age > 90 ? " · feito raro" : "") + " · " + (A.DEATHS[r.death] ? A.DEATHS[r.death].title : "") + "</span></div>";
   }).join("") : '<p class="muted">Você é o primeiro nome desta dinastia.</p>';
   $("shelterBody").innerHTML = h;
 }
@@ -5600,7 +5711,13 @@ function renderCollection() {
           "</b><span>" + esc(got ? obj[k].desc : "Continue liderando para revelar.") + "</span></div>";
       }).join("") + "</div>";
   }
-  $("collectionBody").innerHTML = unlockBlock() +
+  var longevityBlock = meta.oldestLeaderAge ? "<h3>Recorde de longevidade</h3>" +
+    '<div class="collgrid"><div class="collitem"><b>' + meta.oldestLeaderAge + " anos</b><span>" +
+    (meta.oldestLeaderAge > 90
+      ? "Feito raro registrado: um líder passou dos noventa invernos."
+      : "Idade do líder mais velho já registrado. Passar dos 90 é um feito raro.") +
+    "</span></div></div>" : "";
+  $("collectionBody").innerHTML = longevityBlock + unlockBlock() +
     seenBlock("Marcas já carregadas", A.MARKS, meta.marksSeen) +
     seenBlock("Itens já guardados", A.ITEMS, meta.itemsSeen) +
     block("Finais da dinastia", A.ENDINGS, meta.endings) +
